@@ -1,0 +1,179 @@
+version: '2.3'
+
+volumes:
+  assessment_results:
+
+services:  
+
+  ## Deliver jupyter labs interface for students.
+  lab:
+    container_name: jupyter-notebook-server  
+    image: python:3.10-slim
+    init: true
+    working_dir: /dli/task
+    command: >
+      bash -c "
+        pip install jupyterlab ipywidgets requests &&
+        jupyter lab --ip 0.0.0.0 --port 9010 --no-browser --allow-root --NotebookApp.token='' --NotebookApp.password=''
+      "
+    volumes:  
+      - ../notebooks/:/dli/task/
+      - ./nginx.conf:/dli/task/composer/nginx.conf
+      - ./docker-compose.yml:/dli/task/composer/docker-compose.yml
+      - ./docker-compose.override.yml:/dli/task/composer/docker-compose.override.yml
+    ports:  
+      - "7860:7860"
+      - "9010:9010"
+      - "9011:9011"
+      - "9012:9012"
+    environment:  
+      - NVIDIA_DEFAULT_MODE=open
+      - NVIDIA_BASE_URL=http://llm_client:9000/v1
+      - JUPYTER_TOKEN
+
+  ## Deliver a server to interface with host docker orchestration
+  docker_router:
+    container_name: docker_router
+    image: python:3.10-slim
+    working_dir: /app
+    command: >
+      bash -c "
+        pip install flask docker &&
+        python -c 'import flask, docker; from flask import Flask, jsonify; import docker; app=Flask(__name__); client=docker.from_env(); @app.route(\"/containers\"); def containers(): return jsonify([{\"name\": c.name, \"status\": c.status} for c in client.containers.list(all=True)]); @app.route(\"/help\"); def help(): return \"Docker Router API\"; app.run(host=\"0.0.0.0\", port=8070)'
+      "
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock  
+    ports:
+      - "8070:8070"
+
+  ## Deliver your llm_client microservice
+  llm_client:
+    container_name: llm_client
+    image: python:3.10-slim
+    working_dir: /llm_client
+    command: >
+      bash -c "
+        pip install fastapi uvicorn openai &&
+        python -c 'from fastapi import FastAPI; import uvicorn; app=FastAPI(); @app.get(\"/v1/chat/completions\"); def chat(): return {\"choices\": [{\"message\": {\"content\": \"Hello from LLM client!\"}}]}; uvicorn.run(app, host=\"0.0.0.0\", port=9000)'
+      "
+    volumes:
+      - ../notebooks/llm_client:/llm_client
+    ports:
+      - "9000:9000"
+
+  ## Deliver your gradio frontend for assessment and web ui
+  frontend: 
+    container_name: frontend
+    image: python:3.10-slim
+    working_dir: /app
+    command: >
+      bash -c "
+        pip install gradio &&
+        python -c 'import gradio as gr; demo=gr.Interface(fn=lambda x: f\"Echo: {x}\", inputs=\"text\", outputs=\"text\", title=\"RAG Agent Frontend\"); demo.launch(server_name=\"0.0.0.0\", server_port=8090)'
+      "
+    volumes: 
+      - ../notebooks/:/notebooks/
+      - assessment_results:/results
+    ports:
+      - "8090:8090"
+    depends_on: 
+      - "lab"
+    environment:
+      - APP_BIND_PORT=8090
+
+  chatbot: 
+    container_name: chatbot
+    image: python:3.10-slim
+    working_dir: /app
+    command: >
+      bash -c "
+        pip install gradio &&
+        python -c 'import gradio as gr; demo=gr.Interface(fn=lambda x: f\"Chatbot: {x}\", inputs=\"text\", outputs=\"text\", title=\"Course Chatbot\"); demo.launch(server_name=\"0.0.0.0\", server_port=8999)'
+      "
+    volumes: 
+      - ../notebooks/:/notebooks/
+      - ../notebooks/imgs/:/app/imgs
+      - ../notebooks/slides/:/app/slides
+      - ../notebooks/chatbot/notebook_chunks.json:/app/notebook_chunks.json
+    ports:
+      - "8999:8999"
+    depends_on: 
+      - "lab"
+    environment:
+      - APP_BIND_PORT=8999
+
+  ## Reverse-proxy option
+  frontend_rproxy: 
+    container_name: frontend_rproxy
+    image: python:3.10-slim
+    working_dir: /app
+    command: >
+      bash -c "
+        pip install gradio &&
+        python -c 'import gradio as gr; demo=gr.Interface(fn=lambda x: f\"RProxy Echo: {x}\", inputs=\"text\", outputs=\"text\", title=\"RAG Agent Frontend (RProxy)\"); demo.launch(server_name=\"0.0.0.0\", server_port=8091, root_path=\"/8090\")'
+      "
+    volumes: 
+      - ../notebooks/:/notebooks/
+      - assessment_results:/results
+    ports:
+      - "8091:8091"
+    depends_on: 
+      - "lab"
+    environment:
+      - APP_ROOT_PATH=/8090 
+      - APP_BIND_PORT=8091
+
+  chatbot_rproxy: 
+    container_name: chatbot_rproxy
+    image: python:3.10-slim
+    working_dir: /app
+    command: >
+      bash -c "
+        pip install gradio &&
+        python -c 'import gradio as gr; demo=gr.Interface(fn=lambda x: f\"Chatbot RProxy: {x}\", inputs=\"text\", outputs=\"text\", title=\"Course Chatbot (RProxy)\"); demo.launch(server_name=\"0.0.0.0\", server_port=8998, root_path=\"/8999\")'
+      "
+    volumes: 
+      - ../notebooks/:/notebooks/
+      - ../notebooks/imgs/:/app/imgs
+      - ../notebooks/slides/:/app/slides
+      - ../notebooks/chatbot/notebook_chunks.json:/app/notebook_chunks.json
+    ports:
+      - "8998:8998"
+    depends_on: 
+      - "lab"
+    environment:
+      - APP_ROOT_PATH=/8999
+      - APP_BIND_PORT=8998
+
+  ## Modifier service
+  mod:
+    container_name: modifier
+    image: python:3.10-slim
+    command: ["sleep", "infinity"]
+    volumes: 
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ../notebooks/:/notebooks/
+    depends_on: 
+      - "frontend"
+
+  ## Assessment microservice
+  assessment:
+    image: python:3.10-slim
+    command: ["sleep", "infinity"]
+    volumes:
+      - assessment_results:/dli/assessment_results/
+      - ./assessment:/dli/assessment
+
+  ## Reverse-proxy service
+  nginx:
+    image: nginx:1.15.12-alpine
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf
+    ports:
+      - "80:80"
+    depends_on:
+      - lab
+
+networks:
+  default:
+    name: nvidia-llm
